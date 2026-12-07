@@ -1,0 +1,615 @@
+name: Minecraft Lite Stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: "Username Minecraft offline"
+        required: false
+        default: "Player"
+      remote_port:
+        description: "Port RDP/Stream publik FRP"
+        required: false
+        default: ""
+      mc_version:
+        description: "Versi Minecraft Java"
+        required: false
+        default: "1.12.2"
+      resolution:
+        description: "Resolusi layar VNC/Stream"
+        required: false
+        default: "800x450"
+
+jobs:
+  minecraft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Setup Sistem & Unduh Minecraft
+        env:
+          MC_VER: ${{ inputs.mc_version }}
+          MC_USER: ${{ inputs.username }}
+        run: |
+          set -e
+          MC_VER="${MC_VER:-1.12.2}"
+          MC_USER="${MC_USER:-Player}"
+          mkdir -p /tmp/mc/game/natives /tmp/mc/game/libraries /tmp/mc/game/assets /tmp/mc/config/openbox
+
+          for svc in docker docker.socket containerd snapd mysql postgresql mongod nginx apache2; do
+            sudo systemctl stop "$svc" 2>/dev/null || true
+          done
+
+          JAVA_PKG="openjdk-8-jre"
+          MC_MINOR=$(echo "$MC_VER" | awk -F. '{print ($2+0)}')
+          MC_PATCH=$(echo "$MC_VER" | awk -F. '{print ($3+0)}')
+          if [ "$MC_MINOR" -ge 21 ] || { [ "$MC_MINOR" -eq 20 ] && [ "$MC_PATCH" -ge 5 ]; }; then
+            JAVA_PKG="openjdk-21-jre"
+          elif [ "$MC_MINOR" -ge 17 ]; then
+            JAVA_PKG="openjdk-17-jre"
+          fi
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            tigervnc-standalone-server tigervnc-common tigervnc-tools dbus-x11 openbox pulseaudio pulseaudio-utils ffmpeg \
+            libgl1 libglx-mesa0 libgl1-mesa-dri libopenal1 libxxf86vm1 libxcursor1 libxrandr2 libxrender1 libxtst6 libxi6 libxinerama1 x11-xserver-utils x11-utils xdotool \
+            curl python3 "$JAVA_PKG"
+
+          if ! command -v node >/dev/null 2>&1; then
+            curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+          fi
+
+          cat <<'OBEOF' > /tmp/mc/config/openbox/rc.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <openbox_config xmlns="http://openbox.org/3.4/rc">
+            <theme><name>Clearlooks</name><keepBorder>no</keepBorder></theme>
+            <desktops><number>1</number></desktops>
+            <applications>
+              <application class="*"><decor>no</decor><maximized>yes</maximized></application>
+            </applications>
+          </openbox_config>
+          OBEOF
+
+          cat <<'OPTEOF' > /tmp/mc/game/options.txt
+          renderDistance:2
+          maxFps:30
+          particles:2
+          fancyGraphics:false
+          ao:0
+          clouds:false
+          enableVsync:false
+          mipmapLevels:0
+          entityShadows:false
+          useVbo:true
+          fullscreen:false
+          pauseOnLostFocus:false
+          snooperEnabled:false
+          OPTEOF
+
+          cat <<'PYEOF' > /tmp/mc/mc_dl.py
+          import hashlib, json, os, sys, urllib.request, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+
+          ver, user = sys.argv[1], sys.argv[2]
+          base = "/tmp/mc/game"
+          natives_dir = os.path.join(base, "natives")
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "MinecraftLite/1.0"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode("utf-8"))
+
+          import http.client, threading, urllib.parse
+          _tls = threading.local()
+          def _get_conn(host):
+              c = getattr(_tls, "c", None)
+              if c is None:
+                  c = {}
+                  _tls.c = c
+              conn = c.get(host)
+              if conn is None:
+                  conn = http.client.HTTPSConnection(host, timeout=30)
+                  c[host] = conn
+              return conn
+
+          def dl_file(url, dest, sha1=None):
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              if os.path.exists(dest) and sha1 and hashlib.sha1(open(dest, "rb").read()).hexdigest() == sha1:
+                  return
+              u = urllib.parse.urlsplit(url)
+              path = u.path + ("?" + u.query if u.query else "")
+              for _ in range(4):
+                  try:
+                      conn = _get_conn(u.netloc)
+                      conn.request("GET", path, headers={"User-Agent": "MinecraftLite/1.0", "Connection": "keep-alive"})
+                      resp = conn.getresponse()
+                      data = resp.read()
+                      if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+                          u = urllib.parse.urlsplit(resp.getheader("Location"))
+                          path = u.path + ("?" + u.query if u.query else "")
+                          continue
+                      if resp.status == 200:
+                          open(dest, "wb").write(data)
+                          return
+                      _tls.c.pop(u.netloc, None)
+                  except Exception:
+                      try: _tls.c.pop(u.netloc, None)
+                      except Exception: pass
+              raise RuntimeError("Gagal unduh: " + url)
+
+          def rule_allows(rules):
+              if not rules:
+                  return True
+              allow = False
+              for r in rules:
+                  os_name = (r.get("os") or {}).get("name")
+                  if os_name is None or os_name == "linux":
+                      allow = (r.get("action") == "allow")
+              return allow
+
+          manifest = fetch_json("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json")
+          vmeta_url = next((v["url"] for v in manifest["versions"] if v["id"] == ver), None)
+          if not vmeta_url:
+              raise SystemExit(f"Versi {ver} tidak ditemukan")
+          vmeta = fetch_json(vmeta_url)
+
+          tasks, cp_list, native_jars = [], [], []
+          client_info = vmeta["downloads"]["client"]
+          client_jar = os.path.join(base, "client.jar")
+          tasks.append((client_info["url"], client_jar, client_info.get("sha1")))
+          bad_arch = ("-natives-linux-arm", "-natives-linux-aarch", "-natives-linux-riscv")
+
+          for lib in vmeta.get("libraries", []):
+              if not rule_allows(lib.get("rules")) or any(b in lib.get("name", "") for b in bad_arch):
+                  continue
+              dl = lib.get("downloads") or {}
+              art = dl.get("artifact")
+              if art:
+                  p = os.path.join(base, "libraries", art["path"])
+                  tasks.append((art["url"], p, art.get("sha1")))
+                  cp_list.append(p)
+                  if "-natives-linux" in p:
+                      native_jars.append(p)
+              nat = (lib.get("natives") or {}).get("linux")
+              if nat:
+                  cl = (dl.get("classifiers") or {}).get(nat.replace("${arch}", "64"))
+                  if cl:
+                      np = os.path.join(base, "libraries", cl["path"])
+                      tasks.append((cl["url"], np, cl.get("sha1")))
+                      native_jars.append(np)
+
+          cp_list.append(client_jar)
+          idx_info = vmeta["assetIndex"]
+          idx_path = os.path.join(base, "assets", "indexes", f"{idx_info['id']}.json")
+          dl_file(idx_info["url"], idx_path, idx_info.get("sha1"))
+          for obj in json.load(open(idx_path, "r", encoding="utf-8")).get("objects", {}).values():
+              h = obj["hash"]
+              tasks.append((f"https://resources.download.minecraft.net/{h[:2]}/{h}", os.path.join(base, "assets", "objects", h[:2], h), h))
+
+          print(f"Mengunduh {len(tasks)} file MC {ver}...")
+          with ThreadPoolExecutor(max_workers=24) as ex:
+              list(ex.map(lambda t: dl_file(*t), tasks))
+
+          for nj in native_jars:
+              if os.path.exists(nj):
+                  with zipfile.ZipFile(nj, "r") as z:
+                      for m in z.namelist():
+                          if not m.startswith("META-INF/") and not m.endswith("/"):
+                              with z.open(m) as src, open(os.path.join(natives_dir, os.path.basename(m)), "wb") as dst:
+                                  dst.write(src.read())
+
+          total_kb = 8192 * 1024
+          for line in open("/proc/meminfo"):
+              if line.startswith("MemTotal:"):
+                  total_kb = int(line.split()[1]); break
+          total_mb = max(2048, total_kb // 1024)
+          xms_mb, xmx_mb = max(1024, int(total_mb * 0.45)), max(1536, int(total_mb * 0.62))
+          uuid_hex = hashlib.md5(("OfflinePlayer:" + user).encode("utf-8")).hexdigest()
+          main_cls = vmeta.get("mainClass", "net.minecraft.client.main.Main")
+          cp_str = ":".join(cp_list)
+
+          lines = [
+              "#!/bin/bash",
+              "export DISPLAY=:1 PULSE_SERVER=tcp:127.0.0.1:4713 PULSE_SINK=thyo_sink",
+              "export LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2",
+              "cd /tmp/mc/game",
+              "exec java \\",
+              f"  -Xms1024M -Xmx{xmx_mb}M \\",
+              "  -XX:+UseG1GC -XX:MaxGCPauseMillis=35 \\",
+              "  -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 \\",
+              "  -Djava.library.path=/tmp/mc/game/natives \\",
+              f'  -cp "{cp_str}" {main_cls} \\',
+              f'  --username "{user}" --version "{ver}" --gameDir /tmp/mc/game \\',
+              f'  --assetsDir /tmp/mc/game/assets --assetIndex "{idx_info["id"]}" \\',
+              f'  --uuid "{uuid_hex}" --accessToken 0 --userType legacy',
+          ]
+          open("/tmp/mc/run_mc.sh", "w").write("\n".join(lines) + "\n")
+          os.chmod("/tmp/mc/run_mc.sh", 0o755)
+          print(f"MC {ver} siap! RAM Java: -Xms{xms_mb}M -Xmx{xmx_mb}M (total {total_mb}MB)")
+          PYEOF
+          python3 /tmp/mc/mc_dl.py "$MC_VER" "$MC_USER"
+
+      - name: Jalankan VNC, Audio, Minecraft & ThyoMux
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          MC_RES: ${{ inputs.resolution }}
+        run: |
+          set -e
+          PASS="${RDP_PASSWORD:-thyo1234}"
+          RES="${MC_RES:-800x450}"
+          export XDG_RUNTIME_DIR="/tmp/mc/rt"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          VNC_PW_BIN="$(command -v tigervncpasswd || command -v vncpasswd || true)"
+          if [ -n "$VNC_PW_BIN" ]; then printf '%s\n' "$PASS" | "$VNC_PW_BIN" -f > /tmp/mc/vncpass 2>/dev/null || true; fi
+          if [ ! -s /tmp/mc/vncpass ]; then
+            PASS="$PASS" node -e 'const fs=require("fs"),cp=require("child_process"),p=Buffer.alloc(8,0);Buffer.from(process.env.PASS,"latin1").copy(p,0,0,8);try{fs.writeFileSync("/tmp/mc/vncpass",cp.execFileSync("openssl",["enc","-des-ecb","-nopad","-nosalt","-provider","legacy","-provider","default","-K","e84ad660c4721ae0"],{input:p}));}catch(_){fs.writeFileSync("/tmp/mc/vncpass",cp.execFileSync("openssl",["enc","-des-ecb","-nopad","-nosalt","-K","e84ad660c4721ae0"],{input:p}));}'
+          fi
+          chmod 600 /tmp/mc/vncpass
+
+          pulseaudio --kill >/dev/null 2>&1 || true
+          env -u RUNNER_TRACKING_ID setsid pulseaudio --start --exit-idle-time=-1 >/tmp/mc/pa.log 2>&1 </dev/null &
+          for i in $(seq 1 10); do pactl info >/dev/null 2>&1 && break; sleep 0.4; done
+          pactl unload-module module-suspend-on-idle >/dev/null 2>&1 || true
+          pactl load-module module-null-sink sink_name=thyo_sink sink_properties=device.description=ThyoAudio >/dev/null 2>&1 || true
+          pactl set-default-sink thyo_sink >/dev/null 2>&1 || true
+          pactl load-module module-native-protocol-tcp auth-anonymous=1 listen=127.0.0.1 port=4713 >/dev/null 2>&1 || true
+
+          env -u RUNNER_TRACKING_ID setsid Xtigervnc :1 -rfbport 5900 -localhost -geometry "$RES" -depth 24 \
+            -SecurityTypes VncAuth -rfbauth /tmp/mc/vncpass -AlwaysShared -AcceptSetDesktopSize=1 \
+            >/tmp/mc/vnc.log 2>&1 </dev/null &
+          for i in $(seq 1 20); do timeout 1 bash -c '</dev/tcp/127.0.0.1/5900' 2>/dev/null && break; sleep 0.5; done
+          timeout 1 bash -c '</dev/tcp/127.0.0.1/5900' 2>/dev/null || { echo "Xtigervnc gagal start"; cat /tmp/mc/vnc.log || true; exit 1; }
+
+          env -u RUNNER_TRACKING_ID DISPLAY=:1 setsid openbox --config-file /tmp/mc/config/openbox/rc.xml \
+            >/tmp/mc/ob.log 2>&1 </dev/null &
+          sleep 1
+          DISPLAY=:1 xsetroot -solid "#1e293b" >/dev/null 2>&1 || true
+
+          env -u RUNNER_TRACKING_ID setsid /tmp/mc/run_mc.sh >/tmp/mc/mc.log 2>&1 </dev/null &
+          for i in $(seq 1 8); do
+            sleep 1
+            if ! pgrep -x java >/dev/null; then
+              echo "Minecraft berhenti saat startup! Log:"
+              cat /tmp/mc/mc.log || true
+              exit 1
+            fi
+          done
+          echo "--- Tail log Minecraft ---"
+          tail -n 20 /tmp/mc/mc.log || true
+
+          cat <<'JSEOF' > /tmp/mc/thyo-mux.js
+          'use strict';
+          const net = require('net'), crypto = require('crypto'), fs = require('fs');
+          const { spawn, execFileSync } = require('child_process');
+          const LISTEN_PORT = Number(process.env.MUX_PORT || 5901);
+          const VNC_PORT = Number(process.env.VNC_PORT || 5900);
+          const VNC_PASS = String(process.env.VNC_PASS || '');
+          const FFMPEG_BIN = String(process.env.FFMPEG_BIN || '/usr/bin/ffmpeg');
+          const PULSE_SERVER = String(process.env.PULSE_SERVER || 'tcp:127.0.0.1:4713').trim();
+          const PULSE_SOURCE = String(process.env.PULSE_SOURCE || 'thyo_sink.monitor').trim();
+          const ADPCM_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+          const ADPCM_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+          function createAdpcmEncoder() {
+            let pred = 0, idx = 0;
+            return (pcm) => {
+              const samples = (pcm.length >> 1) & ~1, out = Buffer.allocUnsafe(4 + (samples >> 1));
+              out.writeInt16LE(pred, 0); out[2] = idx & 0xff; out[3] = 0;
+              for (let i = 0, pos = 4; i < samples; i += 2) {
+                let bv = 0;
+                for (let sub = 0; sub < 2; sub++) {
+                  const s = pcm.readInt16LE((i + sub) << 1);
+                  let diff = s - pred, nib = 0; if (diff < 0) { nib = 8; diff = -diff; }
+                  let step = ADPCM_STEP[idx], vp = step >> 3;
+                  if (diff >= step) { nib |= 4; diff -= step; vp += step; }
+                  step >>= 1; if (diff >= step) { nib |= 2; diff -= step; vp += step; }
+                  step >>= 1; if (diff >= step) { nib |= 1; vp += step; }
+                  pred = Math.max(-32768, Math.min(32767, pred + ((nib & 8) ? -vp : vp)));
+                  idx = Math.max(0, Math.min(88, idx + ADPCM_IDX[nib]));
+                  if (sub === 0) bv = nib & 0x0f; else bv |= (nib & 0x0f) << 4;
+                }
+                out[pos++] = bv;
+              }
+              return out;
+            };
+          }
+          function revBits(b) { let v = b & 0xff, r = 0; for (let i = 0; i < 8; i++) { r = (r << 1) | (v & 1); v >>= 1; } return r; }
+          function vncDesEncrypt(ch, pass) {
+            const key = Buffer.alloc(8, 0), raw = Buffer.from(String(pass || ''), 'latin1');
+            for (let i = 0; i < Math.min(8, raw.length); i++) key[i] = revBits(raw[i]);
+            try { const c = crypto.createCipheriv('des-ecb', key, null); c.setAutoPadding(false); return Buffer.concat([c.update(ch), c.final()]); }
+            catch (_) { try { return execFileSync('openssl', ['enc','-des-ecb','-nopad','-nosalt','-provider','legacy','-provider','default','-K',key.toString('hex')], { input: ch }); } catch (__) { return execFileSync('openssl', ['enc','-des-ecb','-nopad','-nosalt','-K',key.toString('hex')], { input: ch }); } }
+          }
+          function verifyPass(inp) {
+            const a = Buffer.from(String(inp || ''), 'utf8'), b = Buffer.from(VNC_PASS, 'utf8');
+            return a.length === b.length && crypto.timingSafeEqual(a, b);
+          }
+          class AsyncReader {
+            constructor(sock, init) {
+              this.chunks = init && init.length ? [init] : []; this.total = init ? init.length : 0; this.waiter = null; this.ended = false;
+              sock.on('data', (c) => { this.chunks.push(c); this.total += c.length; this._flush(); });
+              sock.on('end', () => { this.ended = true; this._flush(); });
+              sock.on('close', () => { this.ended = true; this._flush(); });
+              sock.on('error', () => { this.ended = true; this._flush(); });
+            }
+            _flush() {
+              if (!this.waiter) return;
+              const { type, n, resolve, reject } = this.waiter;
+              if (type === 'exact') {
+                if (this.total >= n) { this.waiter = null; resolve(this._take(n)); }
+                else if (this.ended) { this.waiter = null; reject(new Error('EOF')); }
+              } else {
+                const m = Buffer.concat(this.chunks, this.total), idx = m.indexOf(0x0a);
+                if (idx !== -1) {
+                  this.waiter = null;
+                  const line = m.subarray(0, idx).toString('utf8').replace(/\r$/, ''), rest = m.subarray(idx + 1);
+                  this.chunks = rest.length ? [rest] : []; this.total = rest.length; resolve(line);
+                } else if (this.total > 4096 || this.ended) { this.waiter = null; reject(new Error('EOF')); }
+              }
+            }
+            _take(n) {
+              if (this.chunks.length === 1 && this.chunks[0].length === n) { const o = this.chunks[0]; this.chunks = []; this.total = 0; return o; }
+              const m = Buffer.concat(this.chunks, this.total), o = Buffer.from(m.subarray(0, n)), r = m.subarray(n);
+              this.chunks = r.length ? [r] : []; this.total = r.length; return o;
+            }
+            readExact(n) {
+              if (n === 0) return Promise.resolve(Buffer.alloc(0));
+              if (this.total >= n) return Promise.resolve(this._take(n));
+              if (this.ended) return Promise.reject(new Error('EOF'));
+              return new Promise((res, rej) => { this.waiter = { type: 'exact', n, resolve: res, reject: rej }; });
+            }
+            readLine() { return new Promise((res, rej) => { this.waiter = { type: 'line', n: 0, resolve: res, reject: rej }; this._flush(); }); }
+          }
+          function resolvePixFmt(bpp, be, r, g, b) {
+            if (bpp === 16) return be ? 'rgb565be' : 'rgb565le';
+            if (!be) return (r===0&&g===8&&b===16)?'rgb0':(r===24&&g===16&&b===8)?'0bgr':(r===8&&g===16&&b===24)?'0rgb':'bgr0';
+            return (r===16&&g===8&&b===0)?'0rgb':(r===0&&g===8&&b===16)?'0bgr':(r===24&&g===16&&b===8)?'rgb0':'bgr0';
+          }
+          function sendPacket(sock, type, payload) {
+            if (sock.destroyed || !sock.writable) return;
+            if (type === 0x01 && sock.writableLength > 160 * 1024) return;
+            if ((type === 0x06 || type === 0x07) && sock.writableLength > 512 * 1024) return;
+            const pkt = Buffer.allocUnsafe(5 + payload.length);
+            pkt[0] = type; pkt.writeUInt32BE(payload.length, 1);
+            if (payload.length > 0) payload.copy(pkt, 5);
+            sock.write(pkt);
+          }
+          async function handleStream(cs, leftover, upSock, upBuf, bannerRead) {
+            cs.setNoDelay(true); cs.setKeepAlive(true, 5000);
+            const cReader = new AsyncReader(cs, leftover);
+            let vncSock = null, ff = null, ffAudio = null, pushTimer = null, audioRetry = null;
+            let audioWanted = false, hsSent = false, closed = false, stage = 'auth', ffErr = '';
+            const errApk = (title, detail) => {
+              if (closed || cs.destroyed || !cs.writable) return;
+              try {
+                if (!hsSent) { hsSent = true; cs.end(JSON.stringify({ ok: false, err: String(title), detail: String(detail || '') }) + '\n'); }
+                else sendPacket(cs, 0x05, Buffer.from(JSON.stringify({ err: String(title), detail: String(detail || '') }), 'utf8'));
+              } catch (_) {}
+            };
+            const stopAudio = () => {
+              if (audioRetry) { clearTimeout(audioRetry); audioRetry = null; }
+              if (ffAudio) { const p = ffAudio; ffAudio = null; try { p.kill('SIGTERM'); } catch (_) {} const k = setTimeout(() => { try { p.kill('SIGKILL'); } catch (_) {} }, 400); if (k.unref) k.unref(); }
+            };
+            const cleanup = () => {
+              if (closed) return; closed = true; audioWanted = false;
+              if (pushTimer) { clearInterval(pushTimer); pushTimer = null; }
+              if (ff) { const p = ff; ff = null; try { p.kill('SIGKILL'); } catch (_) {} }
+              stopAudio();
+              if (vncSock) { try { vncSock.destroy(); } catch (_) {} vncSock = null; }
+              if (!cs.destroyed) { try { cs.destroy(); } catch (_) {} }
+            };
+            cs.on('close', cleanup); cs.on('error', cleanup);
+            try {
+              const authLine = await cReader.readLine();
+              let cfg = {}; try { cfg = JSON.parse(authLine); } catch (_) { errApk('Handshake JSON tidak valid', authLine.slice(0, 120)); return; }
+              if (!verifyPass(cfg.pass)) { errApk('Password salah', 'Pastikan password sama dengan RDP_PASSWORD.'); return; }
+              const fps = Math.max(15, Math.min(60, Number(cfg.fps) || 30));
+              const kbps = Math.max(400, Math.min(6000, Number(cfg.bitrate) || 1400));
+              stage = 'vnc_connect';
+              vncSock = upSock && !upSock.destroyed ? upSock : net.connect(VNC_PORT, '127.0.0.1');
+              vncSock.setNoDelay(true); vncSock.setKeepAlive(true, 15000);
+              const vReader = new AsyncReader(vncSock, upBuf);
+              if (!bannerRead) await vReader.readExact(12);
+              vncSock.write('RFB 003.008\n');
+              const sc = (await vReader.readExact(1))[0];
+              if (sc === 0) throw new Error('VNC lokal menolak koneksi');
+              const types = Array.from(await vReader.readExact(sc));
+              const chosen = types.includes(2) ? 2 : (types.includes(1) ? 1 : -1);
+              if (chosen === -1) throw new Error('Auth VNC lokal tidak didukung');
+              vncSock.write(Buffer.from([chosen]));
+              if (chosen === 2) vncSock.write(vncDesEncrypt(await vReader.readExact(16), VNC_PASS));
+              if ((await vReader.readExact(4)).readUInt32BE(0) !== 0) throw new Error('Auth VNC lokal ditolak');
+              vncSock.write(Buffer.from([1]));
+              const init = await vReader.readExact(24);
+              let fbW = init.readUInt16BE(0), fbH = init.readUInt16BE(2);
+              const bpp = init[4], be = init[6] !== 0, rS = init[14], gS = init[15], bS = init[16];
+              const nameLen = init.readUInt32BE(20);
+              if (nameLen > 0 && nameLen < 8192) await vReader.readExact(nameLen);
+              const bppB = Math.max(1, Math.min(4, bpp >> 3)), pixFmt = resolvePixFmt(bpp, be, rS, gS, bS);
+              const encBuf = Buffer.allocUnsafe(16);
+              encBuf[0] = 2; encBuf[1] = 0; encBuf.writeUInt16BE(3, 2);
+              encBuf.writeInt32BE(1, 4); encBuf.writeInt32BE(0, 8); encBuf.writeInt32BE(-223, 12);
+              vncSock.write(encBuf);
+              let fb = Buffer.alloc(fbW * fbH * bppB, 0), dirty = true, idleTicks = 0, tailFlush = 3, lastForce = 0;
+              const reqUpdate = (inc) => {
+                if (!vncSock || vncSock.destroyed) return;
+                const b = Buffer.allocUnsafe(10); b[0] = 3; b[1] = inc ? 1 : 0;
+                b.writeUInt16BE(0, 2); b.writeUInt16BE(0, 4); b.writeUInt16BE(fbW, 6); b.writeUInt16BE(fbH, 8);
+                vncSock.write(b);
+              };
+              const startEncoder = () => {
+                if (ff) { try { ff.kill('SIGKILL'); } catch (_) {} ff = null; }
+                ffErr = '';
+                const args = ['-loglevel','error','-f','rawvideo','-pix_fmt',pixFmt,'-s',fbW+'x'+fbH,'-r',String(fps),'-i','pipe:0','-vf','scale=trunc(iw/2)*2:trunc(ih/2)*2','-c:v','libx264','-preset','ultrafast','-tune','zerolatency','-threads','1','-profile:v','baseline','-level','3.1','-pix_fmt','yuv420p','-g',String(fps),'-keyint_min',String(Math.max(10,Math.floor(fps/2))),'-b:v',kbps+'k','-maxrate',Math.round(kbps*1.25)+'k','-bufsize',Math.round(kbps*0.6)+'k','-bf','0','-x264-params','sliced-threads=0:slices=1:repeat-headers=1:aud=1','-flush_packets','1','-f','h264','pipe:1'];
+                const p = spawn(FFMPEG_BIN, args, { stdio: ['pipe','pipe','pipe'] }); ff = p;
+                p.stdout.on('data', (c) => { if (ff === p) sendPacket(cs, 0x01, c); });
+                p.stderr.on('data', (c) => { if (ff === p) ffErr = (ffErr + c.toString('utf8')).slice(-800); });
+                p.stdin.on('error', () => {});
+                p.on('exit', (code, sig) => { if (ff === p && !closed && code !== 0 && sig !== 'SIGKILL') { errApk('Encoder ffmpeg berhenti (' + code + ')', ffErr); setTimeout(cleanup, 150); } });
+              };
+              const wantAdpcm = String(cfg.audioCodec || '').toLowerCase() === 'adpcm';
+              const hasAudio = Boolean(PULSE_SERVER);
+              audioWanted = hasAudio && (cfg.audio !== false);
+              const startAudio = (restarts) => {
+                if (closed || !audioWanted || !hasAudio) return;
+                stopAudio();
+                let carry = Buffer.alloc(0); const FRAME = 2880, encAdpcm = wantAdpcm ? createAdpcmEncoder() : null;
+                const p = spawn(FFMPEG_BIN, ['-loglevel','error','-thread_queue_size','1024','-f','pulse','-i',PULSE_SOURCE,'-af','aresample=async=1:min_hard_comp=0.100:first_pts=0','-ac','1','-ar','24000','-f','s16le','-flush_packets','1','pipe:1'], { stdio: ['ignore','pipe','ignore'], env: { ...process.env, PULSE_SERVER } });
+                ffAudio = p;
+                p.stdout.on('data', (c) => {
+                  if (ffAudio !== p || closed || !audioWanted) return;
+                  carry = carry.length ? Buffer.concat([carry, c]) : c;
+                  while (carry.length >= FRAME) { const fr = carry.subarray(0, FRAME); carry = carry.subarray(FRAME); sendPacket(cs, encAdpcm ? 0x07 : 0x06, encAdpcm ? encAdpcm(fr) : fr); }
+                });
+                p.on('exit', () => {
+                  if (ffAudio !== p) return; ffAudio = null;
+                  if (!closed && audioWanted && (restarts || 0) < 5) audioRetry = setTimeout(() => { audioRetry = null; startAudio((restarts || 0) + 1); }, 1500);
+                });
+              };
+              stage = 'streaming'; hsSent = true;
+              cs.write(JSON.stringify({ ok: true, w: fbW, h: fbH, fps, codec: 'h264', audio: hasAudio, audioRate: 24000, audioChannels: 1, audioCodec: wantAdpcm ? 'adpcm' : 'pcm' }) + '\n');
+              startEncoder(); reqUpdate(false);
+              if (ff && ff.stdin && !ff.stdin.destroyed) { try { ff.stdin.write(fb); } catch (_) {} }
+              if (audioWanted) setTimeout(() => { if (!closed && audioWanted) startAudio(0); }, 200);
+              pushTimer = setInterval(() => {
+                if (!ff || !ff.stdin || ff.stdin.destroyed || ff.stdin.writableLength > fb.length * 2 || cs.writableLength > 128 * 1024) return;
+                if (dirty) { dirty = false; idleTicks = 0; tailFlush = 2; ff.stdin.write(fb); }
+                else if (tailFlush > 0) { tailFlush--; ff.stdin.write(fb); }
+                else if (++idleTicks >= fps) { idleTicks = 0; ff.stdin.write(fb); }
+              }, Math.max(16, Math.floor(1000 / fps)));
+              (async () => {
+                try {
+                  while (!cs.destroyed && !vncSock.destroyed) {
+                    const t = (await cReader.readExact(1))[0];
+                    if (t === 0x10) { const p = await cReader.readExact(5), o = Buffer.allocUnsafe(6); o[0]=5; o[1]=p[4]; o.writeUInt16BE(p.readUInt16BE(0),2); o.writeUInt16BE(p.readUInt16BE(2),4); vncSock.write(o); }
+                    else if (t === 0x11) { const p = await cReader.readExact(5), o = Buffer.allocUnsafe(8); o[0]=4; o[1]=p[0]; o.writeUInt16BE(0,2); o.writeUInt32BE(p.readUInt32BE(1),4); vncSock.write(o); }
+                    else if (t === 0x12) { const len = (await cReader.readExact(4)).readUInt32BE(0), txt = await cReader.readExact(Math.min(len,65536)), o = Buffer.allocUnsafe(8+txt.length); o[0]=6; o[1]=0; o[2]=0; o[3]=0; o.writeUInt32BE(txt.length,4); txt.copy(o,8); vncSock.write(o); }
+                    else if (t === 0x13) sendPacket(cs, 0x02, await cReader.readExact(8));
+                    else if (t === 0x14) { reqUpdate(false); const now = Date.now(); if (now - lastForce > 700) { lastForce = now; startEncoder(); dirty = true; tailFlush = 3; if (ff && ff.stdin && !ff.stdin.destroyed) { try { ff.stdin.write(fb); } catch (_) {} } } else dirty = true; }
+                    else if (t === 0x15) await cReader.readExact(1);
+                    else if (t === 0x16) { audioWanted = ((await cReader.readExact(1))[0] !== 0) && hasAudio; if (audioWanted) startAudio(0); else stopAudio(); }
+                    else break;
+                  }
+                } catch (_) {}
+                cleanup();
+              })();
+              const minGap = Math.max(14, Math.floor(1000 / fps)); let lastReq = Date.now();
+              while (!vncSock.destroyed && !cs.destroyed) {
+                const msg = (await vReader.readExact(1))[0];
+                if (msg === 0) {
+                  const nR = (await vReader.readExact(3)).readUInt16BE(1); let resized = false;
+                  for (let r = 0; r < nR; r++) {
+                    const rh = await vReader.readExact(12), rx = rh.readUInt16BE(0), ry = rh.readUInt16BE(2), rw = rh.readUInt16BE(4), rh2 = rh.readUInt16BE(6), enc = rh.readInt32BE(8);
+                    if (enc === 0) {
+                      const raw = await vReader.readExact(rw * rh2 * bppB), rowB = rw * bppB, stride = fbW * bppB;
+                      for (let row = 0; row < rh2; row++) { const dy = ry + row; if (dy >= fbH) break; const cp = Math.min(rowB, (fbW - rx) * bppB); if (cp > 0) raw.copy(fb, dy * stride + rx * bppB, row * rowB, row * rowB + cp); }
+                      dirty = true;
+                    } else if (enc === 1) {
+                      const sp = await vReader.readExact(4), sx = sp.readUInt16BE(0), sy = sp.readUInt16BE(2), stride = fbW * bppB, cp = Math.min(rw, fbW - sx, fbW - rx) * bppB;
+                      if (cp > 0) { const up = sy < ry; for (let i = 0; i < rh2; i++) { const row = up ? (rh2-1-i) : i, sY = sy+row, dY = ry+row; if (sY < fbH && dY < fbH) fb.copy(fb, dY*stride+rx*bppB, sY*stride+sx*bppB, sY*stride+sx*bppB+cp); } }
+                      dirty = true;
+                    } else if (enc === -223 && rw > 0 && rh2 > 0) {
+                      fbW = rw; fbH = rh2; fb = Buffer.alloc(fbW * fbH * bppB, 0);
+                      const rb = Buffer.allocUnsafe(4); rb.writeUInt16BE(fbW, 0); rb.writeUInt16BE(fbH, 2);
+                      sendPacket(cs, 0x03, rb); startEncoder(); resized = true; dirty = true;
+                    } else throw new Error('Encoding VNC tidak dikenal: ' + enc);
+                  }
+                  const wMs = minGap - (Date.now() - lastReq);
+                  if (!resized && wMs > 2) await new Promise((res) => setTimeout(res, wMs));
+                  lastReq = Date.now(); reqUpdate(!resized);
+                } else if (msg === 1) await vReader.readExact((await vReader.readExact(5)).readUInt16BE(3) * 6);
+                else if (msg === 3) { const len = (await vReader.readExact(7)).readUInt32BE(3); sendPacket(cs, 0x04, await vReader.readExact(len)); }
+                else if (msg !== 2) throw new Error('Pesan VNC tidak dikenal: ' + msg);
+              }
+            } catch (e) {
+              try { fs.appendFileSync('/tmp/mc/mux.log', '[' + stage + '] ' + (e && e.stack ? e.stack : e) + '\n'); } catch (_) {}
+              if (!closed) { errApk('Stream error [' + stage + ']', (e && e.message ? e.message : String(e)) + (ffErr ? '\n' + ffErr : '')); await new Promise((res) => setTimeout(res, 150)); }
+            }
+            cleanup();
+          }
+          net.createServer((cs) => {
+            cs.setNoDelay(true); cs.setKeepAlive(true, 5000);
+            const up = net.connect(VNC_PORT, '127.0.0.1'); up.setNoDelay(true); up.setKeepAlive(true, 15000);
+            let decided = false, bannerSent = false, upBuf = Buffer.alloc(0), cliBuf = Buffer.alloc(0);
+            const abort = () => { if (!decided) { try { cs.destroy(); } catch (_) {} try { up.destroy(); } catch (_) {} } };
+            cs.on('error', abort); up.on('error', abort);
+            up.on('data', (c) => { if (!decided) { upBuf = Buffer.concat([upBuf, c]); if (!bannerSent && upBuf.length >= 12) { bannerSent = true; cs.write(upBuf.subarray(0, 12)); upBuf = upBuf.subarray(12); } } });
+            cs.on('data', (c) => {
+              if (decided) return; cliBuf = Buffer.concat([cliBuf, c]); if (cliBuf.length < 12) return; decided = true;
+              const magic = cliBuf.subarray(0, 12).toString('ascii'), rest = cliBuf.subarray(12);
+              if (magic === 'THYO_H264_1\n') { cs.removeAllListeners('data'); cs.removeAllListeners('error'); up.removeAllListeners('data'); up.removeAllListeners('error'); handleStream(cs, rest, up, upBuf, bannerSent); }
+              else { cs.removeAllListeners('data'); up.removeAllListeners('data'); if (upBuf.length > 0) cs.write(upBuf); up.write(cliBuf); cs.pipe(up); up.pipe(cs); cs.on('close', () => up.destroy()); up.on('close', () => cs.destroy()); }
+            });
+          }).listen(LISTEN_PORT, '127.0.0.1', () => console.log('ThyoMux ready on 127.0.0.1:' + LISTEN_PORT));
+          JSEOF
+
+          env -u RUNNER_TRACKING_ID MUX_PORT=5901 VNC_PORT=5900 VNC_PASS="$PASS" \
+            FFMPEG_BIN="$(command -v ffmpeg || echo /usr/bin/ffmpeg)" \
+            PULSE_SERVER="tcp:127.0.0.1:4713" PULSE_SOURCE="thyo_sink.monitor" \
+            setsid nice -n 5 node /tmp/mc/thyo-mux.js >/tmp/mc/mux.log 2>&1 </dev/null &
+
+          for i in $(seq 1 15); do timeout 1 bash -c '</dev/tcp/127.0.0.1/5901' 2>/dev/null && break; sleep 0.5; done
+          timeout 1 bash -c '</dev/tcp/127.0.0.1/5901' 2>/dev/null || { echo "ThyoMux gagal start"; cat /tmp/mc/mux.log || true; exit 1; }
+          echo "VNC, Openbox, PulseAudio, MC & ThyoMux aktif!"
+
+      - name: Tunnel FRP
+        env:
+          IN_PORT: ${{ inputs.remote_port }}
+          SEC_HOST: ${{ secrets.FRP_PUBLIC_HOST }}
+          SEC_SRV: ${{ secrets.FRP_SERVER }}
+          SEC_PORT: ${{ secrets.FRP_PORT }}
+          SEC_TOK: ${{ secrets.FRP_TOKEN }}
+        run: |
+          set -e
+          RPORT="${IN_PORT:-$((41500 + RANDOM % 499))}"
+          F_SRV="${SEC_SRV:-frp.freefrp.net}"
+          F_PORT="${SEC_PORT:-7000}"
+          F_TOK="${SEC_TOK:-freefrp.net}"
+          F_PUB="${SEC_HOST:-windows.thyo.cloud}"
+
+          curl -fsSL "https://github.com/fatedier/frp/releases/download/v0.71.0/frp_0.71.0_linux_amd64.tar.gz" -o /tmp/mc/frp.tgz
+          tar -xzf /tmp/mc/frp.tgz -C /tmp/mc
+          mv /tmp/mc/frp_0.71.0_linux_amd64/frpc /tmp/mc/frpc
+          chmod +x /tmp/mc/frpc
+
+          cat <<TOML > /tmp/mc/frpc.toml
+          serverAddr = "$F_SRV"
+          serverPort = $F_PORT
+
+          [auth]
+          method = "token"
+          token = "$F_TOK"
+
+          [[proxies]]
+          name = "mc-lite-$RPORT"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 5901
+          remotePort = $RPORT
+          TOML
+
+          rm -f /tmp/mc/frpc.log
+          env -u RUNNER_TRACKING_ID setsid /tmp/mc/frpc -c /tmp/mc/frpc.toml >/tmp/mc/frpc.log 2>&1 </dev/null &
+          echo $! > /tmp/mc/frpc.pid
+
+          OK=0
+          for i in $(seq 1 25); do
+            if grep -q "start proxy success" /tmp/mc/frpc.log 2>/dev/null; then OK=1; break; fi
+            sleep 1
+          done
+          if [ "$OK" != "1" ]; then echo "Tunnel FRP gagal terhubung!"; cat /tmp/mc/frpc.log || true; exit 1; fi
+          echo "Tunnel FRP aktif: ${F_PUB}:${RPORT}"
+
+      - name: Jaga VNC, ThyoMux & FRP tetap hidup
+        run: |
+          while pgrep -f "/tmp/mc/frpc" >/dev/null && timeout 2 bash -c '</dev/tcp/127.0.0.1/5901' 2>/dev/null; do
+            if ! pgrep -x java >/dev/null; then
+              echo "[WARN] Minecraft mati! Restarting..."
+              tail -n 25 /tmp/mc/mc.log 2>/dev/null || true
+              env -u RUNNER_TRACKING_ID setsid /tmp/mc/run_mc.sh >/tmp/mc/mc.log 2>&1 </dev/null &
+            fi
+            echo "[OK] $(date '+%H:%M:%S') MC + ThyoMux + FRP aktif"
+            sleep 30
+          done
+          echo "Salah satu service berhenti! Log:"
+          tail -n 30 /tmp/mc/frpc.log /tmp/mc/mux.log /tmp/mc/mc.log 2>/dev/null || true
+          exit 1
